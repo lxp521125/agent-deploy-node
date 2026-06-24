@@ -1,0 +1,263 @@
+// ============================================================================
+// Semver Version Constraint Parser
+// ============================================================================
+
+// ---------------------------------------------------------------------------
+// Parsed semver representation
+// ---------------------------------------------------------------------------
+
+export interface SemVer {
+  major: number;
+  minor: number;
+  patch: number;
+  prerelease?: string;
+  build?: string;
+  raw: string;
+}
+
+// ---------------------------------------------------------------------------
+// Constraint operator types
+// ---------------------------------------------------------------------------
+
+type Operator = "*" | "^" | "~" | ">=" | ">" | "<=" | "<" | "=" | "exact" | "range";
+
+interface ConstraintPart {
+  op: Operator;
+  version: SemVer;
+}
+
+// ---------------------------------------------------------------------------
+// Parse a semver string into a SemVer object
+// ---------------------------------------------------------------------------
+
+export function parseSemver(input: string): SemVer {
+  const trimmed = input.trim();
+  const match = trimmed.match(
+    /^v?(\d+)\.(\d+)\.(\d+)(?:-([\w.]+))?(?:\+([\w.]+))?$/
+  );
+  if (!match) {
+    throw new Error(`Invalid semver string: "${input}"`);
+  }
+  return {
+    major: parseInt(match[1], 10),
+    minor: parseInt(match[2], 10),
+    patch: parseInt(match[3], 10),
+    prerelease: match[4],
+    build: match[5],
+    raw: trimmed,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Compare two SemVer objects: -1 | 0 | 1
+// ---------------------------------------------------------------------------
+
+export function compareSemver(a: SemVer, b: SemVer): number {
+  if (a.major !== b.major) return a.major > b.major ? 1 : -1;
+  if (a.minor !== b.minor) return a.minor > b.minor ? 1 : -1;
+  if (a.patch !== b.patch) return a.patch > b.patch ? 1 : -1;
+
+  // Pre-release versions have lower precedence than the normal version
+  const aPre = a.prerelease ?? "";
+  const bPre = b.prerelease ?? "";
+  if (aPre === bPre) return 0;
+  if (aPre === "") return 1; // no prerelease > has prerelease
+  if (bPre === "") return -1;
+  return aPre > bPre ? 1 : -1;
+}
+
+// ---------------------------------------------------------------------------
+// VersionConstraint class
+// ---------------------------------------------------------------------------
+
+export class VersionConstraint {
+  private parts: ConstraintPart[];
+  private raw: string;
+
+  constructor(constraint: string) {
+    this.raw = constraint.trim();
+    this.parts = this.parseConstraint(this.raw);
+  }
+
+  // ----- public API -----
+
+  /** Check if a version string satisfies this constraint */
+  match(version: string): boolean {
+    const semver = parseSemver(version);
+    return this.matchSemver(semver);
+  }
+
+  /** Given a list of version strings, find the best (highest) match */
+  findBest(versions: string[]): string | null {
+    const parsed = versions.map((v) => {
+      try {
+        return { raw: v, semver: parseSemver(v) };
+      } catch {
+        return null;
+      }
+    });
+
+    const matching = parsed
+      .filter((p): p is { raw: string; semver: SemVer } => p !== null && this.matchSemver(p.semver))
+      .sort((a, b) => compareSemver(b.semver, a.semver));
+
+    return matching.length > 0 ? matching[0].raw : null;
+  }
+
+  toString(): string {
+    return this.raw;
+  }
+
+  // ----- internals -----
+
+  private matchSemver(ver: SemVer): boolean {
+    if (this.parts.length === 0) return true;
+    return this.parts.every((part) => this.matchPart(ver, part));
+  }
+
+  private matchPart(ver: SemVer, part: ConstraintPart): boolean {
+    const cmp = compareSemver(ver, part.version);
+
+    switch (part.op) {
+      case "*":
+        return true;
+
+      case "=":
+      case "exact":
+        return cmp === 0;
+
+      case ">":
+        return cmp > 0;
+
+      case ">=":
+        return cmp >= 0;
+
+      case "<":
+        return cmp < 0;
+
+      case "<=":
+        return cmp <= 0;
+
+      case "^": {
+        // ^1.2.3  :=  >=1.2.3 <2.0.0
+        // ^0.2.3  :=  >=0.2.3 <0.3.0
+        // ^0.0.3  :=  >=0.0.3 <0.0.4
+        const floor = part.version;
+        if (compareSemver(ver, floor) < 0) return false;
+
+        if (floor.major !== 0) {
+          return ver.major === floor.major;
+        }
+        if (floor.minor !== 0) {
+          return ver.major === 0 && ver.minor === floor.minor;
+        }
+        return ver.major === 0 && ver.minor === 0 && ver.patch === floor.patch;
+      }
+
+      case "~": {
+        // ~1.2.3  :=  >=1.2.3 <1.3.0
+        if (compareSemver(ver, part.version) < 0) return false;
+        return ver.major === part.version.major && ver.minor === part.version.minor;
+      }
+
+      case "range": {
+        // Handled as two-part constraint during parsing
+        return true;
+      }
+
+      default:
+        return false;
+    }
+  }
+
+  private parseConstraint(constraint: string): ConstraintPart[] {
+    const trimmed = constraint.trim();
+
+    // Wildcard: * or x or X
+    if (/^[xX*]$/.test(trimmed)) {
+      return [{ op: "*", version: parseSemver("0.0.0") }];
+    }
+
+    // Range: >=1.0.0 <2.0.0
+    const rangeMatch = trimmed.match(/^(>=?.+?)\s+(<.+)$/);
+    if (rangeMatch) {
+      return [
+        ...this.parseSingleConstraint(rangeMatch[1]),
+        ...this.parseSingleConstraint(rangeMatch[2]),
+      ];
+    }
+
+    return this.parseSingleConstraint(trimmed);
+  }
+
+  private parseSingleConstraint(input: string): ConstraintPart[] {
+    const trimmed = input.trim();
+
+    // Wildcard with prefix: 1.* or 1.x
+    const wildcardPrefix = trimmed.match(/^(\d+)\.[xX*]$/);
+    if (wildcardPrefix) {
+      const major = parseInt(wildcardPrefix[1], 10);
+      return [
+        { op: ">=", version: parseSemver(`${major}.0.0`) },
+        { op: "<", version: parseSemver(`${major + 1}.0.0`) },
+      ];
+    }
+
+    // Caret ^
+    if (trimmed.startsWith("^")) {
+      return [{ op: "^", version: parseSemver(trimmed.slice(1)) }];
+    }
+
+    // Tilde ~
+    if (trimmed.startsWith("~")) {
+      return [{ op: "~", version: parseSemver(trimmed.slice(1)) }];
+    }
+
+    // >=
+    if (trimmed.startsWith(">=")) {
+      return [{ op: ">=", version: parseSemver(trimmed.slice(2)) }];
+    }
+
+    // >
+    if (trimmed.startsWith(">") && !trimmed.startsWith(">=")) {
+      return [{ op: ">", version: parseSemver(trimmed.slice(1)) }];
+    }
+
+    // <=
+    if (trimmed.startsWith("<=")) {
+      return [{ op: "<=", version: parseSemver(trimmed.slice(2)) }];
+    }
+
+    // <
+    if (trimmed.startsWith("<") && !trimmed.startsWith("<=")) {
+      return [{ op: "<", version: parseSemver(trimmed.slice(1)) }];
+    }
+
+    // =
+    if (trimmed.startsWith("=")) {
+      return [{ op: "=", version: parseSemver(trimmed.slice(1)) }];
+    }
+
+    // Exact version (no prefix)
+    return [{ op: "exact", version: parseSemver(trimmed) }];
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Standalone convenience functions
+// ---------------------------------------------------------------------------
+
+/** Parse a constraint string into a VersionConstraint instance */
+export function parseConstraint(constraint: string): VersionConstraint {
+  return new VersionConstraint(constraint);
+}
+
+/** Check if `version` satisfies `constraint` */
+export function matchVersion(constraint: string, version: string): boolean {
+  return new VersionConstraint(constraint).match(version);
+}
+
+/** Find the best matching version from a list */
+export function findBestVersion(constraint: string, versions: string[]): string | null {
+  return new VersionConstraint(constraint).findBest(versions);
+}

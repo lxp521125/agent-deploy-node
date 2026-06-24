@@ -1,0 +1,313 @@
+/**
+ * Skill Commands
+ *
+ * Subcommands: pack, verify, upload, download, list
+ */
+
+import { Command } from 'commander';
+import fs from 'node:fs';
+import path from 'node:path';
+import { MarketClient } from '../lib/market.js';
+import { CacheManager } from '../lib/cache.js';
+
+// ── Types ──────────────────────────────────────────────────────────
+
+interface SkillPackOptions {
+  output?: string;
+}
+
+interface SkillVerifyOptions {
+  strict?: boolean;
+}
+
+interface SkillUploadOptions {
+  force?: boolean;
+  'market-url'?: string;
+  'api-key'?: string;
+}
+
+interface SkillDownloadOptions {
+  version?: string;
+  output?: string;
+  'market-url'?: string;
+}
+
+interface SkillListOptions {
+  'market-url'?: string;
+  format?: string;
+}
+
+// ── Helpers ───────────────────────────────────────────────────────
+
+function resolveSkillDir(dir: string): string {
+  const abs = path.resolve(dir);
+  if (!fs.existsSync(abs)) {
+    console.error(`Error: Directory not found: ${abs}`);
+    process.exit(1);
+  }
+  const skillJson = path.join(abs, 'skill.json');
+  if (!fs.existsSync(skillJson)) {
+    console.error(`Error: skill.json not found in ${abs}`);
+    process.exit(1);
+  }
+  return abs;
+}
+
+function resolveSkillMd(dir: string): string {
+  const skillMd = path.join(dir, 'SKILL.md');
+  if (!fs.existsSync(skillMd)) {
+    console.error(`Error: SKILL.md not found in ${dir}`);
+    process.exit(1);
+  }
+  return skillMd;
+}
+
+// ── Pack ──────────────────────────────────────────────────────────
+
+function packAction(dir: string, options: SkillPackOptions): void {
+  const skillDir = resolveSkillDir(dir);
+  resolveSkillMd(skillDir);
+
+  const skillJson = JSON.parse(
+    fs.readFileSync(path.join(skillDir, 'skill.json'), 'utf-8')
+  );
+  const name = skillJson.name ?? 'unknown';
+  const version = skillJson.version ?? '0.0.0';
+
+  // Create tarball using system tar
+  const { execSync } = require('node:child_process') as typeof import('node:child_process');
+  const os = require('node:os') as typeof import('node:os');
+
+  const outputDir = options.output ?? process.cwd();
+  const tarName = `${name}-${version}.tgz`;
+  const tarPath = path.join(path.resolve(outputDir), tarName);
+
+  if (!fs.existsSync(path.resolve(outputDir))) {
+    fs.mkdirSync(path.resolve(outputDir), { recursive: true });
+  }
+
+  try {
+    execSync(
+      `tar -czf "${tarPath}" -C "${path.dirname(skillDir)}" "${path.basename(skillDir)}"`,
+      { stdio: 'pipe' }
+    );
+    console.log(`Packed skill: ${tarPath}`);
+    console.log(`  Name:    ${name}`);
+    console.log(`  Version: ${version}`);
+    console.log(`  Size:    ${fs.statSync(tarPath).size} bytes`);
+  } catch (err) {
+    console.error(`Error packing skill: ${err}`);
+    process.exit(1);
+  }
+}
+
+// ── Verify ────────────────────────────────────────────────────────
+
+function verifyAction(dir: string, options: SkillVerifyOptions): void {
+  const skillDir = resolveSkillDir(dir);
+  const errors: string[] = [];
+  const warnings: string[] = [];
+
+  // Check skill.json
+  const skillJsonPath = path.join(skillDir, 'skill.json');
+  try {
+    const skillJson = JSON.parse(fs.readFileSync(skillJsonPath, 'utf-8'));
+
+    if (!skillJson.name) errors.push('skill.json: missing "name" field');
+    if (!skillJson.version) errors.push('skill.json: missing "version" field');
+    if (!skillJson.description) warnings.push('skill.json: missing "description" field');
+
+    if (options.strict && !skillJson.display_name) {
+      warnings.push('skill.json: missing "display_name" field (strict mode)');
+    }
+  } catch (e) {
+    errors.push(`skill.json: invalid JSON - ${e}`);
+  }
+
+  // Check SKILL.md
+  const skillMdPath = path.join(skillDir, 'SKILL.md');
+  if (!fs.existsSync(skillMdPath)) {
+    errors.push('SKILL.md not found');
+  } else {
+    const content = fs.readFileSync(skillMdPath, 'utf-8');
+    if (content.trim().length === 0) {
+      warnings.push('SKILL.md is empty');
+    }
+  }
+
+  // Check optional files
+  const scriptsDir = path.join(skillDir, 'scripts');
+  if (fs.existsSync(scriptsDir)) {
+    const scripts = fs.readdirSync(scriptsDir);
+    if (scripts.length > 0) {
+      console.log(`  Found ${scripts.length} script(s) in scripts/`);
+    }
+  }
+
+  const templatesDir = path.join(skillDir, 'templates');
+  if (fs.existsSync(templatesDir)) {
+    const templates = fs.readdirSync(templatesDir);
+    if (templates.length > 0) {
+      console.log(`  Found ${templates.length} template(s) in templates/`);
+    }
+  }
+
+  // Report
+  if (errors.length === 0 && warnings.length === 0) {
+    console.log(`Skill "${path.basename(skillDir)}" is valid.`);
+  } else {
+    if (warnings.length > 0) {
+      console.log('Warnings:');
+      for (const w of warnings) {
+        console.log(`  - ${w}`);
+      }
+    }
+    if (errors.length > 0) {
+      console.log('Errors:');
+      for (const e of errors) {
+        console.log(`  - ${e}`);
+      }
+      process.exit(1);
+    }
+  }
+}
+
+// ── Upload ───────────────────────────────────────────────────────
+
+async function uploadAction(dir: string, options: SkillUploadOptions): Promise<void> {
+  const skillDir = resolveSkillDir(dir);
+  resolveSkillMd(skillDir);
+
+  const client = new MarketClient({
+    baseUrl: options['market-url'],
+    apiKey: options['api-key'],
+  });
+
+  console.log(`Uploading skill from: ${skillDir}`);
+
+  try {
+    const result = await client.uploadSkill(skillDir, {
+      force: options.force,
+      apiKey: options['api-key'],
+      marketUrl: options['market-url'],
+    });
+
+    if (result.success) {
+      console.log(`Skill uploaded successfully!`);
+      if (result.data) {
+        console.log(`  Name:    ${result.data.name}`);
+        console.log(`  Version: ${result.data.version}`);
+      }
+    } else {
+      console.error(`Upload failed: ${result.error}`);
+      process.exit(1);
+    }
+  } catch (err) {
+    console.error(`Error uploading skill: ${err}`);
+    process.exit(1);
+  }
+}
+
+// ── Download ──────────────────────────────────────────────────────
+
+async function downloadAction(ref: string, options: SkillDownloadOptions): Promise<void> {
+  const version = options.version ?? 'latest';
+  const outputDir = path.resolve(options.output ?? `./${ref}`);
+
+  const client = new MarketClient({
+    baseUrl: options['market-url'],
+  });
+
+  console.log(`Downloading skill: ${ref}@${version}`);
+
+  try {
+    const destPath = await client.downloadSkill(ref, version, outputDir, {
+      marketUrl: options['market-url'],
+    });
+    console.log(`Skill downloaded to: ${destPath}`);
+  } catch (err) {
+    console.error(`Error downloading skill: ${err}`);
+    process.exit(1);
+  }
+}
+
+// ── List ──────────────────────────────────────────────────────────
+
+async function listAction(options: SkillListOptions): Promise<void> {
+  const client = new MarketClient({
+    baseUrl: options['market-url'],
+  });
+
+  try {
+    const skills = await client.listSkills();
+
+    if (skills.length === 0) {
+      console.log('No skills found on the marketplace.');
+      return;
+    }
+
+    console.log(`Available Skills (${skills.length}):`);
+    console.log('─'.repeat(60));
+
+    for (const skill of skills) {
+      console.log(`  ${skill.name}@${skill.version}`);
+      if (skill.display_name) {
+        console.log(`    Display: ${skill.display_name}`);
+      }
+      if (skill.description) {
+        console.log(`    Desc: ${skill.description}`);
+      }
+      if (skill.author) {
+        console.log(`    Author: ${skill.author}`);
+      }
+      console.log('');
+    }
+  } catch (err) {
+    console.error(`Error listing skills: ${err}`);
+    process.exit(1);
+  }
+}
+
+// ── Register ──────────────────────────────────────────────────────
+
+export function registerSkillCommand(program: Command): void {
+  const skill = new Command('skill')
+    .description('Manage Skill packages (pack, verify, upload, download, list)');
+
+  skill
+    .command('pack <dir>')
+    .description('Package a skill directory into a .tgz tarball')
+    .option('-o, --output <dir>', 'Output directory for the tarball')
+    .action(packAction);
+
+  skill
+    .command('verify <dir>')
+    .description('Verify a skill directory has valid structure')
+    .option('--strict', 'Enable strict validation')
+    .action(verifyAction);
+
+  skill
+    .command('upload <dir>')
+    .description('Upload a skill package to the marketplace')
+    .option('--force', 'Force overwrite if version exists')
+    .option('--market-url <url>', 'Marketplace URL')
+    .option('--api-key <key>', 'API key for authentication')
+    .action(uploadAction);
+
+  skill
+    .command('download <ref>')
+    .description('Download a skill from the marketplace')
+    .option('-v, --version <version>', 'Version to download (default: latest)')
+    .option('-o, --output <dir>', 'Output directory')
+    .option('--market-url <url>', 'Marketplace URL')
+    .action(downloadAction);
+
+  skill
+    .command('list')
+    .description('List all available skills on the marketplace')
+    .option('--market-url <url>', 'Marketplace URL')
+    .option('--format <type>', 'Output format (table, json)', 'table')
+    .action(listAction);
+
+  program.addCommand(skill);
+}

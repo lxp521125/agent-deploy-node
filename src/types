@@ -1,0 +1,147 @@
+// ============================================================================
+// Agent Deploy — Core Type Definitions
+// ============================================================================
+
+// ---------------------------------------------------------------------------
+// Skill Package Types
+// ---------------------------------------------------------------------------
+
+export interface SkillIdentity {
+  name: string;
+  version: string;
+  display_name: string;
+  description: string;
+  author: string;
+  license?: string;
+  tags?: string[];
+}
+
+export interface SkillJson {
+  schema_version: string;
+  identity: SkillIdentity;
+  content: {
+    format: string;
+    source: string;
+    content?: string;
+    file?: string;
+  };
+  capabilities?: string[];
+  scripts?: Record<string, string>;
+  parameters?: Record<string, unknown>;
+}
+
+// ---------------------------------------------------------------------------
+// MCP Server Package Types
+// ---------------------------------------------------------------------------
+
+export interface MCPServerJson {
+  schema_version: string;
+  identity: {
+    name: string;
+    version: string;
+    display_name: string;
+    description: string;
+    author: string;
+    license?: string;
+    tags?: string[];
+  };
+  config: {
+    type: "stdio" | "sse" | "kimi-webbridge";
+    command?: string;
+    args?: string[];
+    env?: Record<string, string>;
+    url?: string;
+  };
+  tools?: Array<{
+    name: string;
+    description: string;
+    inputSchema?: Record<string, unknown>;
+  }>;
+  required_env?: string[];
+}
+
+// ---------------------------------------------------------------------------
+// Agent Types
+// ---------------------------------------------------------------------------
+
+export interface AgentJson {
+  schema_version: string;
+  identity: {
+    name: string;
+    version: string;
+    display_name: string;
+    description: string;
+    author: string;
+    tags?: string[];
+    icon?: string;
+    category?: string;
+  };
+  instructions: {
+    format: string;
+    source: string;
+    content?: string;
+    file?: string;
+  };
+  capabilities?: string[];
+  skills?: (SkillRef | SkillJson)[];
+  mcp_servers?: (MCPRef | MCPServerJson)[];
+}
+
+// ---------------------------------------------------------------------------
+// Market Reference Types (v3.1)
+// ---------------------------------------------------------------------------
+
+export interface SkillRef {
+  ref: string;
+  version: string;
+  market_url: string;
+  source: "market";
+}
+
+export interface MCPRef {
+  ref: string;
+  version: string;
+  market_url: string;
+  source: "market";
+  env_override?: Record<string, string>;
+}
+
+// Type guard: check if a skill entry is a SkillRef
+export function isSkillRef(entry: SkillRef | SkillJson): entry is SkillRef {
+  return "source" in entry && entry.source === "market" && "ref" in entry;
+}
+
+// Type guard: check if an mcp_servers entry is an MCPRef
+export function isMCPRef(entry: MCPRef | MCPServerJson): entry is MCPRef {
+  return "source" in entry && entry.source === "market" && "ref" in entry;
+}
+
+// ---------------------------------------------------------------------------
+// Operation Result Types
+// ---------------------------------------------------------------------------
+
+export interface PackageResult {
+  path: string;
+  size: number;
+  format: string;
+}
+
+export interface ValidationResult {
+  valid: boolean;
+  errors: string[];
+  warnings: string[];
+}
+
+export interface CacheEntry {
+  ref: string;
+  version: string;
+  path: string;
+  downloaded_at: string;
+}
+
+export interface MarketHealth {
+  status: string;
+  version: string;
+  agents_count: number;
+  uptime: number;
+}
